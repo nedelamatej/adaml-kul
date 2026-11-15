@@ -8,21 +8,27 @@
 # Aut.: Moriom Akter
 #       Matej Nedela
 #       Monowarul Sabbir
-# Date: 14/11/2026
-# Ver.: 1.0
+# Date: 15/11/2026
+# Ver.: 1.1
 
 import re
+from collections import Counter
 
 import contractions
+import matplotlib.pyplot as plt
 import nltk
 import numpy as np
 from datasets import load_dataset
 from nltk.corpus import stopwords
 from nltk.tokenize import word_tokenize
 from scipy.sparse import csr_matrix
+from scipy.stats import gaussian_kde
+from sklearn.decomposition import PCA, TruncatedSVD
+from sklearn.feature_extraction.text import TfidfTransformer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import classification_report
+from sklearn.metrics import ConfusionMatrixDisplay, classification_report
 from sklearn.model_selection import train_test_split
+from umap import UMAP
 
 nltk.download("stopwords", quiet=True)
 nltk.download("punkt_tab", quiet=True)
@@ -30,10 +36,10 @@ nltk.download("punkt_tab", quiet=True)
 ds = load_dataset("stanfordnlp/imdb")
 
 X_full = ds["train"]["text"]
-y_full = ds["train"]["label"]
+y_full = np.array(ds["train"]["label"])
 
 X_test = ds["test"]["text"]
-y_test = ds["test"]["label"]
+y_test = np.array(ds["test"]["label"])
 
 X_train, X_val, y_train, y_val = train_test_split(
     X_full, y_full, test_size=0.2, stratify=y_full, random_state=42
@@ -53,7 +59,7 @@ def tokenize(review: str) -> list[str]:
     return [token for token in tokens if token.isalpha() and token not in stop_words]
 
 
-def vectorize(reviews: list[list[str]], vocabulary: dict[str, int]) -> csr_matrix:
+def vectorize(reviews: np.ndarray, vocabulary: dict[str, int]) -> csr_matrix:
     token_ids = []
 
     for review in reviews:
@@ -72,9 +78,9 @@ def vectorize(reviews: list[list[str]], vocabulary: dict[str, int]) -> csr_matri
     return csr_matrix((data, (rows, cols)), shape=(len(reviews), len(vocabulary)))
 
 
-X_train_tokens = [tokenize(review) for review in X_train]
-X_val_tokens = [tokenize(review) for review in X_val]
-X_test_tokens = [tokenize(review) for review in X_test]
+X_train_tokens = np.array([tokenize(review) for review in X_train], dtype=object)
+X_val_tokens = np.array([tokenize(review) for review in X_val], dtype=object)
+X_test_tokens = np.array([tokenize(review) for review in X_test], dtype=object)
 
 vocabulary = {
     token: i for i, token in enumerate(sorted({t for r in X_train_tokens for t in r}))
@@ -97,3 +103,134 @@ y_pred = lr_model.predict(X_val_matrix)
 
 print(f"LR model accuracy:  {accuracy:.2%}", end="\n\n")
 print(classification_report(y_val, y_pred, target_names=["neg.", "pos."], digits=4))
+
+# Review lengths graph
+
+lengths = np.array([len(review.split()) for review in X_train])
+
+x = np.linspace(0, 1000, 500)
+
+plt.figure(figsize=(12, 3))
+plt.axis((0, 1000, 0, 0.006))
+plt.grid(alpha=0.5)
+
+plt.plot(x, gaussian_kde(lengths[y_train == 0])(x), color="tab:red", label="Negative")
+plt.plot(x, gaussian_kde(lengths[y_train == 1])(x), color="tab:green", label="Positive")
+
+plt.xlabel("Review length [words]")
+plt.ylabel("Density")
+plt.legend()
+
+plt.subplots_adjust(left=0.075, right=0.975, bottom=0.175, top=0.95)
+plt.savefig("figs/review_lengths.svg")
+
+# Dimensionality reduction graph
+
+sample = np.random.default_rng(42).choice(len(y_train), size=3000, replace=False)
+
+X_sample = TfidfTransformer().fit_transform(X_train_matrix[sample])
+X_sample = TruncatedSVD(n_components=50, random_state=42).fit_transform(X_sample)
+
+pca = PCA()
+X_pca = np.asarray(pca.fit_transform(X_sample))
+
+umap = UMAP(n_neighbors=32, random_state=42, compatibility_layout=True)
+X_umap = np.asarray(umap.fit_transform(X_sample))
+
+colors = np.where(y_train[sample] == 1, "tab:green", "tab:red")
+
+fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+
+ax[0].axis((-0.2, 0.5, -0.4, 0.3))
+ax[0].grid(alpha=0.5)
+ax[0].scatter(X_pca[:, 0], X_pca[:, 1], s=4, c=colors, alpha=0.5)
+ax[0].set_title("Principal Component Analysis (PCA)")
+ax[0].set_xlabel(f"Principal component 1 ({pca.explained_variance_ratio_[0]:.2%})")
+ax[0].set_ylabel(f"Principal component 2 ({pca.explained_variance_ratio_[1]:.2%})")
+
+ax[1].axis((7, 14, 0, 7))
+ax[1].grid(alpha=0.5)
+ax[1].scatter(X_umap[:, 0], X_umap[:, 1], s=4, c=colors, alpha=0.5)
+ax[1].set_title("Uniform Manifold Approximation and Projection (UMAP)")
+ax[1].set_xlabel("UMAP dimension 1")
+ax[1].set_ylabel("UMAP dimension 2")
+
+ax[0].scatter([], [], color="tab:red", label="Negative")
+ax[0].scatter([], [], color="tab:green", label="Positive")
+ax[0].legend(loc="lower right")
+
+fig.subplots_adjust(left=0.075, right=0.975, bottom=0.125, top=0.925)
+fig.savefig("figs/dimensionality_reduction.png", dpi=300)
+
+# Distinctive words graph
+
+neg = Counter(t for r in X_train_tokens[y_train == 0] for t in set(r))
+pos = Counter(t for r in X_train_tokens[y_train == 1] for t in set(r))
+
+words = np.array([w for w in neg | pos if neg[w] + pos[w] >= 0.01 * len(y_train)])
+ratios = np.array([np.log((pos[w] + 1) / (neg[w] + 1)) for w in words])
+
+idx = np.argsort(ratios)
+top = np.concatenate([idx[:15], idx[-15:]])
+
+plt.figure(figsize=(12, 3.25))
+plt.axis((-0.5, 29.5, -2.5, 2.5))
+plt.grid(alpha=0.5, axis="y")
+
+plt.axhline(0, color="black", alpha=0.5)
+
+plt.bar(range(30), ratios[top], color=np.where(ratios[top] > 0, "tab:green", "tab:red"))
+
+plt.xticks(
+    range(30), words[top].tolist(), ha="right", rotation=45, rotation_mode="anchor"
+)
+
+plt.ylabel("Log ratio")
+
+plt.subplots_adjust(left=0.075, right=0.975, bottom=0.3, top=0.95)
+plt.savefig("figs/distinctive_words.svg")
+
+# Coefficients graph
+
+words = np.array(list(vocabulary))
+coefs = lr_model.coef_[0]
+
+idx = np.argsort(coefs)
+top = np.concatenate([idx[:15], idx[-15:]])
+
+plt.figure(figsize=(12, 3.25))
+plt.axis((-0.5, 29.5, -2.5, 2.5))
+plt.grid(alpha=0.5, axis="y")
+
+plt.axhline(0, color="black", alpha=0.5)
+
+plt.bar(range(30), coefs[top], color=np.where(coefs[top] > 0, "tab:green", "tab:red"))
+
+plt.xticks(
+    range(30), words[top].tolist(), ha="right", rotation=45, rotation_mode="anchor"
+)
+
+plt.ylabel("Coefficient")
+
+plt.subplots_adjust(left=0.075, right=0.975, bottom=0.3, top=0.95)
+plt.savefig("figs/coefficients.svg")
+
+# Confusion matrix graph
+
+plt.figure(figsize=(12, 3))
+
+ConfusionMatrixDisplay.from_predictions(
+    y_val,
+    y_pred,
+    display_labels=["Negative", "Positive"],
+    cmap="Greys",
+    colorbar=False,
+    im_kw={"aspect": "auto"},
+    text_kw={"fontsize": 15},
+    ax=plt.gca(),
+)
+
+plt.yticks(rotation=90, va="center")
+
+plt.subplots_adjust(left=0.075, right=0.975, bottom=0.175, top=0.95)
+plt.savefig("figs/confusion_matrix.svg")
